@@ -1,143 +1,246 @@
-using System;
-using Nuke.Common;
-using Nuke.Common.Execution;
-using Nuke.Common.IO;
-using Nuke.Common.ProjectModel;
-using Nuke.Common.Tooling;
-using Nuke.Common.Tools.DotNet;
-using Nuke.Common.Tools.GitVersion;
+using Cake.Common;
+using Cake.Common.Build;
+using Cake.Common.Diagnostics;
+using Cake.Common.IO;
+using Cake.Common.Tools.DotNet;
+using Cake.Common.Tools.DotNet.Build;
+using Cake.Common.Tools.DotNet.MSBuild;
+using Cake.Common.Tools.DotNet.Pack;
+using Cake.Common.Tools.DotNet.Test;
+using Cake.Common.Tools.GitVersion;
+using Cake.Core;
+using Cake.Core.IO;
+using Cake.Frosting;
 
-using static Nuke.Common.Tools.DotNet.DotNetTasks;
-
-[UnsetVisualStudioEnvironmentVariables]
-class Build : NukeBuild
+public static class Program
 {
-    public static int Main () => Execute<Build>(x => x.Compile);
-
-    protected override void OnBuildInitialized()
+    public static int Main(string[] args)
     {
-        base.OnBuildInitialized();
-
-        ProcessTasks.DefaultLogInvocation = true;
-        ProcessTasks.DefaultLogOutput = true;
-
-        if (GitVersion is null
-            && IsLocalBuild == false)
+        // Equivalent of Nuke's [UnsetVisualStudioEnvironmentVariables]: don't let a VS-hosted MSBuild leak into the build.
+        foreach (var variable in new[] { "MSBuildExtensionsPath", "MSBUILD_EXE_PATH", "MSBuildSDKsPath", "MSBuildLoadMicrosoftTargetsReadOnly" })
         {
-            throw new Exception("Could not initialize GitVersion.");
+            Environment.SetEnvironmentVariable(variable, null);
         }
 
-        Serilog.Log.Information("IsLocalBuild      : {0}", IsLocalBuild.ToString());
-
-        Serilog.Log.Information("Informational     : {0}", InformationalVersion);
-        Serilog.Log.Information("SemVer            : {0}", SemVer);
-        Serilog.Log.Information("FullSemVer        : {0}", FullSemVer);
-        Serilog.Log.Information("AssemblySemVer    : {0}", AssemblySemVer);
-        Serilog.Log.Information("AssemblySemFileVer: {0}", AssemblySemFileVer);
-        Serilog.Log.Information("MajorMinorPatch   : {0}", MajorMinorPatch);
+        return new CakeHost()
+               .UseContext<BuildContext>()
+               .UseLifetime<BuildLifetime>()
+               .UseWorkingDirectory(FindRootDirectory())
+               .InstallTool(new Uri("dotnet:?package=GitVersion.Tool&version=6.5.1"))
+               .Run(NormalizeArguments(args));
     }
 
-    [Parameter("Configuration to build - Default is 'Debug' (local) or 'Release' (server)")]
-    readonly Configuration Configuration = IsLocalBuild ? Configuration.Debug : Configuration.Release;
-
-    [Solution(GenerateProjects = true)] readonly Solution Solution;
-
-    [GitVersion(Framework = "netcoreapp3.1")] readonly GitVersion GitVersion;
-
-    string InformationalVersion => GitVersion?.InformationalVersion ?? "1.0.0";
-    string SemVer => GitVersion?.SemVer ?? "1.0.0";
-    string FullSemVer => GitVersion?.FullSemVer ?? "1.0.0";
-    string AssemblySemVer => GitVersion?.AssemblySemVer ?? "1.0.0";
-    string AssemblySemFileVer => GitVersion?.AssemblySemFileVer ?? "1.0.0";
-    string MajorMinorPatch => GitVersion?.MajorMinorPatch ?? "1.0.0";
-
-    AbsolutePath BuildBinDirectory => RootDirectory / "bin";
-
-    AbsolutePath SourceDirectory => RootDirectory / "src";
-
-    [Parameter]
-    readonly AbsolutePath ArtifactsDirectory = RootDirectory / "artifacts";
-
-    AbsolutePath TestResultsDir => RootDirectory / "TestResults";
-
-    Target Restore => _ => _
-        .Executes(() =>
+    // Keeps the Nuke style positional target ("build.cmd CI") working by mapping it to "--target=CI".
+    private static IEnumerable<string> NormalizeArguments(string[] args)
+    {
+        if (args.Length > 0
+            && args[0].StartsWith('-') == false)
         {
-        });
+            return new[] { $"--target={args[0]}" }.Concat(args.Skip(1));
+        }
 
-    Target Compile => _ => _
-        .DependsOn(Restore)
-        .Executes(() =>
+        return args;
+    }
+
+    private static string FindRootDirectory()
+    {
+        foreach (var start in new[] { Environment.CurrentDirectory, AppContext.BaseDirectory })
         {
-            DotNetBuild(s => s
-                             .SetProjectFile(Solution)
-                             .SetConfiguration("Debug")
-                             .SetAssemblyVersion(AssemblySemVer)
-                             .SetFileVersion(AssemblySemVer)
-                             .SetInformationalVersion(InformationalVersion));
+            for (var directory = new DirectoryInfo(start); directory is not null; directory = directory.Parent)
+            {
+                if (File.Exists(System.IO.Path.Combine(directory.FullName, "XAMLTools.sln")))
+                {
+                    return directory.FullName;
+                }
+            }
+        }
 
-            DotNetBuild(s => s
-                             .SetProjectFile(Solution)
-                             .SetConfiguration("Release")
-                             .SetAssemblyVersion(AssemblySemVer)
-                             .SetFileVersion(AssemblySemVer)
-                             .SetInformationalVersion(InformationalVersion));
-        });
+        throw new InvalidOperationException("Could not find the repository root (XAMLTools.sln).");
+    }
+}
 
-    Target Test => _ => _
-            .After(Compile)
-            .Before(Pack)
-            .Executes(() =>
+public class BuildContext : FrostingContext
+{
+    public BuildContext(ICakeContext context)
+        : base(context)
+    {
+        IsLocalBuild = context.BuildSystem().IsLocalBuild;
+        BuildConfiguration = context.Argument("configuration", IsLocalBuild ? "Debug" : "Release");
+
+        RootDirectory = context.Environment.WorkingDirectory;
+        Solution = RootDirectory.CombineWithFilePath("XAMLTools.sln");
+        SourceDirectory = RootDirectory.Combine("src");
+        BuildBinDirectory = RootDirectory.Combine("bin");
+        TestResultsDirectory = RootDirectory.Combine("TestResults");
+        ArtifactsDirectory = context.Argument("artifacts-directory", RootDirectory.Combine("artifacts").FullPath);
+    }
+
+    public bool IsLocalBuild { get; }
+
+    public string BuildConfiguration { get; }
+
+    public DirectoryPath RootDirectory { get; }
+
+    public FilePath Solution { get; }
+
+    public DirectoryPath SourceDirectory { get; }
+
+    public DirectoryPath BuildBinDirectory { get; }
+
+    public DirectoryPath TestResultsDirectory { get; }
+
+    public DirectoryPath ArtifactsDirectory { get; }
+
+    public GitVersion? GitVersion { get; set; }
+
+    public string InformationalVersion => GitVersion?.InformationalVersion ?? "1.0.0";
+
+    public string SemVer => GitVersion?.SemVer ?? "1.0.0";
+
+    public string FullSemVer => GitVersion?.FullSemVer ?? "1.0.0";
+
+    public string AssemblySemVer => GitVersion?.AssemblySemVer ?? "1.0.0";
+
+    public string AssemblySemFileVer => GitVersion?.AssemblySemFileVer ?? "1.0.0";
+
+    public string MajorMinorPatch => GitVersion?.MajorMinorPatch ?? "1.0.0";
+
+    public DotNetMSBuildSettings CreateBuildMSBuildSettings()
+    {
+        return new DotNetMSBuildSettings()
+               .SetAssemblyVersion(AssemblySemVer)
+               .SetFileVersion(AssemblySemVer)
+               .SetInformationalVersion(InformationalVersion);
+    }
+
+    public DotNetMSBuildSettings CreatePackMSBuildSettings()
+    {
+        var settings = new DotNetMSBuildSettings()
+                       .SetVersion(FullSemVer)
+                       .SetAssemblyVersion(AssemblySemVer)
+                       .SetFileVersion(AssemblySemFileVer)
+                       .SetInformationalVersion(InformationalVersion);
+
+        if (GitVersion is not null)
         {
-            TestResultsDir.CreateOrCleanDirectory();
+            settings.WithProperty("RepositoryBranch", GitVersion.BranchName)
+                    .WithProperty("RepositoryCommit", GitVersion.Sha);
+        }
 
-            DotNetTest(_ => _
-                .SetConfiguration(Configuration)
-                .SetProjectFile(SourceDirectory / "tests" / "XAMLTools.Tests")
-                .SetProcessWorkingDirectory(SourceDirectory / "tests" / "XAMLTools.Tests")
-                .EnableNoBuild()
-                .EnableNoRestore()
-                .AddLoggers("trx")
-                .SetResultsDirectory(TestResultsDir)
-                .SetVerbosity(DotNetVerbosity.normal));
-        });
+        return settings;
+    }
+}
 
-    Target Pack => _ => _
-        .DependsOn(Compile)
-        .Produces(ArtifactsDirectory / "*.nupkg", ArtifactsDirectory / "*.zip")
-        .Executes(() =>
+public sealed class BuildLifetime : FrostingLifetime<BuildContext>
+{
+    public override void Setup(BuildContext context, ISetupContext info)
+    {
+        try
         {
-            ArtifactsDirectory.CreateOrCleanDirectory();
+            context.GitVersion = context.GitVersion(new GitVersionSettings { NoFetch = true });
+        }
+        catch (Exception exception)
+        {
+            if (context.IsLocalBuild == false)
+            {
+                throw new Exception("Could not initialize GitVersion.", exception);
+            }
 
-            DotNetPack(s => s
-                .SetProject(SourceDirectory / "XAMLTools.MSBuild")
-                .SetConfiguration(Configuration)
+            context.Warning("Could not initialize GitVersion: {0}", exception.Message);
+        }
 
-                .When(_ => GitVersion is not null, x => x
-                                                   .SetProperty("RepositoryBranch", GitVersion?.BranchName)
-                                                   .SetProperty("RepositoryCommit", GitVersion?.Sha))
-                .SetVersion(FullSemVer)
-                .SetAssemblyVersion(AssemblySemVer)
-                .SetFileVersion(AssemblySemFileVer)
-                .SetInformationalVersion(InformationalVersion));
+        context.Information("IsLocalBuild      : {0}", context.IsLocalBuild);
+        context.Information("Configuration     : {0}", context.BuildConfiguration);
 
-            (BuildBinDirectory / Configuration / "XAMLTools").CompressTo(ArtifactsDirectory / $"XAMLTools-v{FullSemVer}.zip");
+        context.Information("Informational     : {0}", context.InformationalVersion);
+        context.Information("SemVer            : {0}", context.SemVer);
+        context.Information("FullSemVer        : {0}", context.FullSemVer);
+        context.Information("AssemblySemVer    : {0}", context.AssemblySemVer);
+        context.Information("AssemblySemFileVer: {0}", context.AssemblySemFileVer);
+        context.Information("MajorMinorPatch   : {0}", context.MajorMinorPatch);
+    }
 
-            DotNetPack(s => s
-                            .SetProject(SourceDirectory / "XAMLTools")
-                            .SetConfiguration(Configuration)
+    public override void Teardown(BuildContext context, ITeardownContext info)
+    {
+    }
+}
 
-                            .When(_ => GitVersion is not null, x => x
-                                                               .SetProperty("RepositoryBranch", GitVersion?.BranchName)
-                                                               .SetProperty("RepositoryCommit", GitVersion?.Sha))
-                            .SetVersion(FullSemVer)
-                            .SetAssemblyVersion(AssemblySemVer)
-                            .SetFileVersion(AssemblySemFileVer)
-                            .SetInformationalVersion(InformationalVersion));
+[TaskName("Compile")]
+public sealed class CompileTask : FrostingTask<BuildContext>
+{
+    public override void Run(BuildContext context)
+    {
+        foreach (var configuration in new[] { "Debug", "Release" })
+        {
+            context.DotNetBuild(context.Solution.FullPath, new DotNetBuildSettings
+            {
+                Configuration = configuration,
+                MSBuildSettings = context.CreateBuildMSBuildSettings(),
+            });
+        }
+    }
+}
+
+// Like the Nuke build, Test does not depend on Compile (it runs with --no-build), it only runs after it when both are requested.
+[TaskName("Test")]
+public sealed class TestTask : FrostingTask<BuildContext>
+{
+    public override void Run(BuildContext context)
+    {
+        context.CleanDirectory(context.TestResultsDirectory);
+
+        var testProjectDirectory = context.SourceDirectory.Combine("tests").Combine("XAMLTools.Tests");
+
+        context.DotNetTest(testProjectDirectory.FullPath, new DotNetTestSettings
+        {
+            Configuration = context.BuildConfiguration,
+            WorkingDirectory = testProjectDirectory,
+            NoBuild = true,
+            NoRestore = true,
+            Loggers = new[] { "trx" },
+            ResultsDirectory = context.TestResultsDirectory,
+            Verbosity = DotNetVerbosity.Normal,
         });
+    }
+}
 
-    // ReSharper disable once UnusedMember.Local
-    // ReSharper disable once InconsistentNaming
-    Target CI => _ => _
-        .DependsOn(Compile, Test, Pack);
+[TaskName("Pack")]
+[IsDependentOn(typeof(CompileTask))]
+public sealed class PackTask : FrostingTask<BuildContext>
+{
+    public override void Run(BuildContext context)
+    {
+        context.CleanDirectory(context.ArtifactsDirectory);
+
+        Pack(context, "XAMLTools.MSBuild");
+
+        context.Zip(context.BuildBinDirectory.Combine(context.BuildConfiguration).Combine("XAMLTools"),
+                    context.ArtifactsDirectory.CombineWithFilePath($"XAMLTools-v{context.FullSemVer}.zip"));
+
+        Pack(context, "XAMLTools");
+    }
+
+    private static void Pack(BuildContext context, string projectName)
+    {
+        context.DotNetPack(context.SourceDirectory.Combine(projectName).FullPath, new DotNetPackSettings
+        {
+            Configuration = context.BuildConfiguration,
+            MSBuildSettings = context.CreatePackMSBuildSettings(),
+        });
+    }
+}
+
+// ReSharper disable once InconsistentNaming
+[TaskName("CI")]
+[IsDependentOn(typeof(CompileTask))]
+[IsDependentOn(typeof(TestTask))]
+[IsDependentOn(typeof(PackTask))]
+public sealed class CITask : FrostingTask<BuildContext>
+{
+}
+
+[TaskName("Default")]
+[IsDependentOn(typeof(CompileTask))]
+public sealed class DefaultTask : FrostingTask<BuildContext>
+{
 }

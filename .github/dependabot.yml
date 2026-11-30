@@ -9,6 +9,3 @@ updates:
   - dependency-name: System.Text.Json
     versions:
     - ">= 5.a, < 6"
-  - dependency-name: Nuke.Common
-    versions:
-    - 5.1.0
