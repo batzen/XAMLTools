@@ -16,6 +16,11 @@ public static class Program
 {
     public static int Main(string[] args)
     {
+        // CI systems (e.g. AppVeyor) read the build output as UTF-8.
+        // Without this, the output is written using the console code page, which scrambles non-ASCII characters (e.g. the task summary table).
+        // On Windows this also switches the console code page, so child processes sharing the console write UTF-8, too.
+        Console.OutputEncoding = new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
         // Equivalent of Nuke's [UnsetVisualStudioEnvironmentVariables]: don't let a VS-hosted MSBuild leak into the build.
         foreach (var variable in new[] { "MSBuildExtensionsPath", "MSBUILD_EXE_PATH", "MSBuildSDKsPath", "MSBuildLoadMicrosoftTargetsReadOnly" })
         {
